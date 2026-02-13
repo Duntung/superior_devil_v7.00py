@@ -1,0 +1,1155 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+SUPERIOR DEVIL V5 - All-in-One
+Phiên bản nâng cấp toàn diện từ E1.py
+- Kiến trúc hướng đối tượng, loại bỏ biến global
+- AI Scoring V5 + Online Learning (Random Forest tùy chọn)
+- Quản lý vốn đa chiến lược (Martingale, Anti, Fibonacci, Kelly)
+- Backtest tích hợp, lưu lịch sử SQLite
+- Giao diện Rich nâng cao (Heatmap, thanh đếm ngược, biểu đồ kill)
+- Cảnh báo Telegram, chế độ Dry-run
+"""
+
+from __future__ import annotations
+import json
+import sys
+import time
+import threading
+import random
+import logging
+import math
+import re
+import sqlite3
+import queue
+from collections import defaultdict, deque
+from dataclasses import dataclass, field, asdict
+from datetime import datetime
+from typing import Any, Dict, Tuple, Optional, List, Union, Callable
+from urllib.parse import urlparse, parse_qs
+from enum import Enum
+
+import pytz
+import requests
+import websocket
+from rich.console import Console, Group
+from rich.table import Table
+from rich.panel import Panel
+from rich.live import Live
+from rich.align import Align
+from rich.rule import Rule
+from rich.text import Text
+from rich import box
+from rich.layout import Layout
+from rich.progress import BarColumn, Progress, TextColumn, TimeRemainingColumn
+from rich.columns import Columns
+
+# ---------- Optional imports (Machine Learning, Telegram) ----------
+try:
+    import numpy as np
+    from sklearn.ensemble import RandomForestClassifier
+    SKLEARN_AVAILABLE = True
+except ImportError:
+    SKLEARN_AVAILABLE = False
+    RandomForestClassifier = None
+
+try:
+    import telegram
+    TELEGRAM_AVAILABLE = True
+except ImportError:
+    TELEGRAM_AVAILABLE = False
+    telegram = None
+
+# ---------- Cấu hình mặc định (có thể ghi đè bằng file JSON) ----------
+DEFAULT_CONFIG = {
+    "user_id": None,
+    "secret_key": None,
+    "auto_bet": True,
+    "dry_run": False,                 # Chế độ chạy thử, không cược thật
+    "bet_strategy": "MARTINGALE",     # MARTINGALE, ANTI, FIBONACCI, KELLY
+    "base_bet": 1.0,
+    "multiplier": 2.0,
+    "kelly_fraction": 0.25,
+    "max_bet_percent": 0.1,           # 10% số dư
+    "pause_after_losses": 0,
+    "skip_after_rounds": 0,
+    "ai_config": {
+        "min_survive_rate": 0.55,
+        "max_recent_kills": 3,
+        "bpp_trap_low": 500.0,
+        "bpp_trap_high": 4000.0,
+        "use_ml": False,              # Bật/tắt Random Forest (cần sklearn)
+        "ml_retrain_interval": 20     # Huấn luyện lại sau mỗi N ván
+    },
+    "telegram_token": None,
+    "telegram_chat_id": None,
+    "db_path": "superior_devil.db"
+}
+
+# ---------- Enum cho trạng thái UI ----------
+class UIState(Enum):
+    IDLE = "IDLE"
+    ANALYZING = "ANALYZING"
+    PREDICTED = "PREDICTED"
+    RESULT = "RESULT"
+
+# ---------- Hằng số game ----------
+ROOM_NAMES = {
+    1: "📦 Nhà kho", 2: "🪑 Phòng họp", 3: "👔 Phòng giám đốc", 4: "💬 Phòng trò chuyện",
+    5: "🎥 Phòng giám sát", 6: "🏢 Văn phòng", 7: "💰 Phòng tài vụ", 8: "👥 Phòng nhân sự"
+}
+ROOM_ORDER = [1, 2, 3, 4, 5, 6, 7, 8]
+WS_URL = "wss://api.escapemaster.net/escape_master/ws"
+BET_API_URL = "https://api.escapemaster.net/escape_game/bet"
+WALLET_API_URL = "https://wallet.3games.io/api/wallet/user_asset"
+
+# ---------- Utility Functions ----------
+tz = pytz.timezone("Asia/Ho_Chi_Minh")
+console = Console()
+logger = logging.getLogger("superior_devil_v5")
+logger.setLevel(logging.INFO)
+logger.addHandler(logging.FileHandler("superior_devil_v5.log", encoding="utf-8"))
+
+_num_re = re.compile(r"-?\d+[\d,]*\.?\d*")
+
+def parse_number(x: Any) -> Optional[float]:
+    if x is None: return None
+    if isinstance(x, (int, float)): return float(x)
+    s = str(x)
+    m = _num_re.search(s)
+    if not m: return None
+    token = m.group(0).replace(",", "")
+    try: return float(token)
+    except: return None
+
+def human_ts() -> str:
+    return datetime.now(tz).strftime("%Y-%m-%d %H:%M:%S")
+
+def safe_input(prompt: str, default: Any = None, cast: Optional[type] = None) -> Any:
+    try:
+        s = input(prompt).strip()
+    except EOFError:
+        return default
+    if s == "":
+        return default
+    if cast:
+        try: return cast(s)
+        except: return default
+    return s
+
+# ---------- Database Manager (SQLite) ----------
+class Database:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._init_db()
+    
+    def _init_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS rounds (
+                    issue_id INTEGER PRIMARY KEY,
+                    killed_room INTEGER,
+                    timestamp TEXT
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS bets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    issue_id INTEGER,
+                    room_id INTEGER,
+                    amount REAL,
+                    result TEXT,
+                    delta REAL,
+                    algo TEXT,
+                    timestamp TEXT,
+                    killed_room_id INTEGER
+                )
+            """)
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS balance_snapshots (
+                    timestamp TEXT,
+                    build REAL,
+                    world REAL,
+                    usdt REAL
+                )
+            """)
+    
+    def insert_round(self, issue_id: int, killed_room: int):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT OR REPLACE INTO rounds (issue_id, killed_room, timestamp) VALUES (?,?,?)",
+                         (issue_id, killed_room, human_ts()))
+    
+    def insert_bet(self, issue_id: int, room_id: int, amount: float, result: str,
+                   delta: float, algo: str, killed_room_id: Optional[int] = None):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("""
+                INSERT INTO bets (issue_id, room_id, amount, result, delta, algo, timestamp, killed_room_id)
+                VALUES (?,?,?,?,?,?,?,?)
+            """, (issue_id, room_id, amount, result, delta, algo, human_ts(), killed_room_id))
+    
+    def insert_balance(self, build: float, world: Optional[float], usdt: Optional[float]):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute("INSERT INTO balance_snapshots (timestamp, build, world, usdt) VALUES (?,?,?,?)",
+                         (human_ts(), build, world, usdt))
+    
+    def get_recent_rounds(self, limit: int = 50):
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("SELECT issue_id, killed_room FROM rounds ORDER BY issue_id DESC LIMIT ?", (limit,))
+            return cur.fetchall()
+    
+    def get_bet_history(self, limit: int = 100):
+        with sqlite3.connect(self.db_path) as conn:
+            cur = conn.execute("SELECT * FROM bets ORDER BY id DESC LIMIT ?", (limit,))
+            return cur.fetchall()
+
+# ---------- Notifier (Telegram) ----------
+class Notifier:
+    def __init__(self, token: Optional[str], chat_id: Optional[str]):
+        self.token = token
+        self.chat_id = chat_id
+        self.enabled = bool(token and chat_id) and TELEGRAM_AVAILABLE
+        if self.enabled:
+            try:
+                self.bot = telegram.Bot(token=token)
+            except:
+                self.enabled = False
+    
+    def send(self, message: str):
+        if not self.enabled:
+            return
+        try:
+            self.bot.send_message(chat_id=self.chat_id, text=message, parse_mode='HTML')
+        except Exception as e:
+            logger.error(f"Telegram send error: {e}")
+
+# ---------- Balance Poller (Thread) ----------
+class BalancePoller(threading.Thread):
+    def __init__(self, user_id: int, secret_key: str, interval: float = 4.0,
+                 callback: Optional[Callable[[float, float, dict], None]] = None):
+        super().__init__(daemon=True)
+        self.user_id = user_id
+        self.secret_key = secret_key
+        self.interval = interval
+        self.callback = callback
+        self._stop_event = threading.Event()
+        self.last_build = None
+    
+    def stop(self):
+        self._stop_event.set()
+    
+    def run(self):
+        while not self._stop_event.is_set():
+            try:
+                build, world, usdt = self._fetch()
+                if build is not None and self.callback:
+                    delta = 0.0 if self.last_build is None else build - self.last_build
+                    self.last_build = build
+                    self.callback(build, delta, {"ts": human_ts()})
+            except Exception as e:
+                logger.error(f"BalancePoller error: {e}")
+            # Sleep với check stop event
+            for _ in range(int(self.interval * 5)):
+                if self._stop_event.is_set():
+                    break
+                time.sleep(0.2)
+    
+    def _fetch(self):
+        headers = {
+            "accept": "*/*",
+            "user-id": str(self.user_id),
+            "user-secret-key": self.secret_key,
+            "content-type": "application/json"
+        }
+        payload = {"user_id": self.user_id, "source": "home"}
+        try:
+            resp = requests.post(WALLET_API_URL, json=payload, headers=headers, timeout=6)
+            resp.raise_for_status()
+            data = resp.json()
+            # Parse balance
+            build = None
+            if isinstance(data, dict):
+                d = data.get("data") or data
+                if isinstance(d, dict):
+                    cwallet = d.get("cwallet") or {}
+                    build = parse_number(cwallet.get("ctoken_contribute") or cwallet.get("ctoken") or d.get("build"))
+                    world = parse_number(d.get("world") or d.get("xworld"))
+                    usdt = parse_number(d.get("usdt") or d.get("kusdt"))
+            return build, world, usdt
+        except Exception as e:
+            logger.debug(f"Balance fetch error: {e}")
+            return None, None, None
+
+# ---------- Bet Manager (Quản lý vốn) ----------
+class BetManager:
+    def __init__(self, config: dict):
+        self.config = config
+        self.base_bet = config["base_bet"]
+        self.multiplier = config["multiplier"]
+        self.strategy = config["bet_strategy"]
+        self.kelly_fraction = config["kelly_fraction"]
+        self.max_bet_percent = config["max_bet_percent"]
+        self.current_bet = self.base_bet
+        self.win_streak = 0
+        self.lose_streak = 0
+        self.balance = 0.0
+        self.estimated_win_rate = 0.5   # Cập nhật sau mỗi ván
+    
+    def update_balance(self, balance: float):
+        self.balance = balance
+    
+    def update_win_rate(self, win_rate: float):
+        self.estimated_win_rate = max(0.01, min(0.99, win_rate))
+    
+    def calculate_bet(self) -> float:
+        """Tính tiền cược dựa trên chiến lược"""
+        if self.strategy == "MARTINGALE":
+            if self.lose_streak == 0:
+                self.current_bet = self.base_bet
+            else:
+                self.current_bet = self.base_bet * (self.multiplier ** self.lose_streak)
+        elif self.strategy == "ANTI":
+            if self.win_streak > 0:
+                self.current_bet = self.base_bet * (1 + 0.1 * self.win_streak)
+            else:
+                self.current_bet = self.base_bet
+        elif self.strategy == "FIBONACCI":
+            fib = [1,1,2,3,5,8,13,21]
+            idx = min(self.lose_streak, len(fib)-1)
+            self.current_bet = self.base_bet * fib[idx]
+        elif self.strategy == "KELLY":
+            # Công thức Kelly cho cược 1:1
+            p = self.estimated_win_rate
+            kelly = (p * 2 - 1) / 1.0
+            kelly = max(0, kelly * self.kelly_fraction)
+            self.current_bet = self.balance * min(kelly, self.max_bet_percent)
+        else:
+            self.current_bet = self.base_bet
+        
+        # Giới hạn theo % số dư và tối thiểu 0.01
+        max_allowed = self.balance * self.max_bet_percent
+        if self.current_bet > max_allowed:
+            self.current_bet = max_allowed
+        if self.current_bet < 0.01:
+            self.current_bet = 0.01
+        return self.current_bet
+    
+    def record_result(self, is_win: bool, amount: float):
+        if is_win:
+            self.win_streak += 1
+            self.lose_streak = 0
+        else:
+            self.win_streak = 0
+            self.lose_streak += 1
+
+# ---------- AI Engine (V5) ----------
+class AIEngine:
+    def __init__(self, config: dict):
+        self.config = config
+        self.use_ml = config.get("use_ml", False) and SKLEARN_AVAILABLE
+        self.model = None
+        if self.use_ml:
+            self.model = RandomForestClassifier(n_estimators=50, max_depth=5, random_state=42)
+            self.feature_buffer = []   # (features, label)
+        
+        # Lịch sử kill gần đây
+        self.kill_history = deque(maxlen=50)
+        self.room_stats = {r: {"kills": 0, "survives": 0, "last_kill_round": 0,
+                               "historical_bpp": deque(maxlen=50)} for r in ROOM_ORDER}
+        self.round_index = 0
+        self.last_killed_room = None
+    
+    def update_result(self, killed_room: int):
+        """Cập nhật sau mỗi ván có kết quả"""
+        self.kill_history.append(killed_room)
+        for r in ROOM_ORDER:
+            if r == killed_room:
+                self.room_stats[r]["kills"] += 1
+                self.room_stats[r]["last_kill_round"] = self.round_index
+            else:
+                self.room_stats[r]["survives"] += 1
+        self.round_index += 1
+        self.last_killed_room = killed_room
+    
+    def update_room_bpp(self, rid: int, bpp: float):
+        if bpp > 0:
+            self.room_stats[rid]["historical_bpp"].append(bpp)
+    
+    def _extract_features(self, rid: int, room_state: dict) -> List[float]:
+        """Feature vector cho phòng rid"""
+        st = room_state.get(rid, {})
+        players = st.get("players", 0)
+        bet = st.get("bet", 0)
+        bpp = bet / players if players > 0 else 0.0
+        
+        stats = self.room_stats[rid]
+        kills = stats["kills"]
+        survives = stats["survives"]
+        total = kills + survives
+        kill_rate = (kills + 1) / (total + 2) if total > 0 else 0.5
+        survive_rate = 1 - kill_rate
+        
+        # Tính toán toàn thị trường
+        all_players = sum(r.get("players", 0) for r in room_state.values())
+        all_bet = sum(r.get("bet", 0) for r in room_state.values())
+        avg_bpp_all = all_bet / max(1, all_players)
+        
+        players_norm = players / max(1, all_players)
+        bet_norm = bet / max(1, all_bet)
+        contrarian = 1.0 - (players_norm + bet_norm) / 2.0
+        
+        # Cold room score
+        last_kill_round = stats["last_kill_round"]
+        cold = 1.0 if last_kill_round == 0 else min(1.0, (self.round_index - last_kill_round) / 10.0)
+        
+        # Tần suất kill gần đây (20 ván)
+        recent_kills = sum(1 for k in self.kill_history if k == rid)
+        freq_penalty = min(1.0, recent_kills / self.config.get("max_recent_kills", 3))
+        
+        # BPP health
+        low = self.config.get("bpp_trap_low", 500)
+        high = self.config.get("bpp_trap_high", 4000)
+        if bpp < low:
+            bpp_score = max(0.0, bpp / low)
+        elif bpp > high:
+            bpp_score = max(0.0, 1.0 - (bpp - high) / high)
+        else:
+            bpp_score = 1.0
+        
+        # BPP deviation
+        hist = stats["historical_bpp"]
+        bpp_dev = 0.0
+        if len(hist) >= 5:
+            avg = sum(hist) / len(hist)
+            if avg > 100:
+                if bpp > avg * 1.5:
+                    bpp_dev = min(1.0, (bpp - avg * 1.5) / avg)
+                elif bpp < avg * 0.5:
+                    bpp_dev = min(1.0, (avg * 0.5 - bpp) / avg)
+        
+        # Pattern penalty (3 ván gần)
+        pattern_penalty = 0.0
+        if len(self.kill_history) >= 3:
+            last3 = list(self.kill_history)[-3:]
+            if last3[0] == rid and last3[2] == rid and last3[1] != rid:
+                pattern_penalty = 0.6
+        # Vùng (low/high)
+        zone = 0 if rid <= 4 else 1
+        kills_low = sum(1 for k in self.kill_history if k <= 4)
+        kills_high = sum(1 for k in self.kill_history if k >= 5)
+        zone_penalty = 0.0
+        if zone == 0 and kills_low > kills_high:
+            zone_penalty = min(1.0, (kills_low - kills_high) / 5)
+        elif zone == 1 and kills_high > kills_low:
+            zone_penalty = min(1.0, (kills_high - kills_low) / 5)
+        
+        # Feature vector
+        features = [
+            players_norm, bet_norm, bpp / 5000,  # scale
+            kill_rate, survive_rate,
+            contrarian, cold, freq_penalty, bpp_score, bpp_dev, pattern_penalty, zone_penalty
+        ]
+        return features
+    
+    def predict(self, room_state: dict) -> Tuple[int, str]:
+        """Chọn phòng tốt nhất, trả về (room_id, algo_name)"""
+        candidates = []
+        for rid in ROOM_ORDER:
+            # Filter cơ bản
+            if self.config.get("avoid_last_kill", True) and rid == self.last_killed_room:
+                continue
+            stats = self.room_stats[rid]
+            survive_rate = (stats["survives"] + 1) / (stats["kills"] + stats["survives"] + 2)
+            if survive_rate < self.config.get("min_survive_rate", 0.55):
+                continue
+            # Nếu có model ML và đủ dữ liệu
+            if self.use_ml and self.model and len(self.feature_buffer) >= 100:
+                feat = self._extract_features(rid, room_state)
+                prob = self.model.predict_proba([feat])[0][1]  # xác suất survive
+                score = prob
+            else:
+                # Heuristic scoring V4
+                feat = self._extract_features(rid, room_state)
+                # Trọng số đơn giản
+                safety = (feat[4] * 0.5 + feat[5] * 1.5 + feat[6] * 1.0 + feat[8] * 1.2)
+                trap = (feat[7] * 1.5 + feat[9] * 1.5 + feat[10] * 1.2 + feat[11] * 1.0)
+                score = safety - trap
+            candidates.append((rid, score))
+        
+        if not candidates:
+            # Fallback: phòng có kill rate thấp nhất
+            fallback = min(ROOM_ORDER, key=lambda r: self.room_stats[r]["kills"])
+            return fallback, "FALLBACK"
+        
+        # Chọn phòng có điểm cao nhất
+        best = max(candidates, key=lambda x: x[1])
+        return best[0], "SUPERIOR_DEVIL_V5"
+    
+    def train_step(self, rid: int, was_killed: bool, room_state: dict):
+        """Online learning: thêm mẫu và huấn luyện lại model"""
+        if not self.use_ml or self.model is None:
+            return
+        feat = self._extract_features(rid, room_state)
+        label = 0 if was_killed else 1
+        self.feature_buffer.append((feat, label))
+        if len(self.feature_buffer) > 500:
+            self.feature_buffer.pop(0)
+        
+        interval = self.config.get("ml_retrain_interval", 20)
+        if len(self.feature_buffer) >= 100 and len(self.feature_buffer) % interval == 0:
+            X = np.array([x[0] for x in self.feature_buffer])
+            y = np.array([x[1] for x in self.feature_buffer])
+            self.model.fit(X, y)
+
+# ---------- WebSocket Client ----------
+class WebSocketClient(threading.Thread):
+    def __init__(self, user_id: int, secret_key: str,
+                 on_issue_stat: Callable,
+                 on_countdown: Callable,
+                 on_result: Callable):
+        super().__init__(daemon=True)
+        self.user_id = user_id
+        self.secret_key = secret_key
+        self.on_issue_stat = on_issue_stat
+        self.on_countdown = on_countdown
+        self.on_result = on_result
+        self.ws = None
+        self.stop_event = threading.Event()
+    
+    def stop(self):
+        self.stop_event.set()
+        if self.ws:
+            self.ws.close()
+    
+    def run(self):
+        backoff = 0.6
+        while not self.stop_event.is_set():
+            try:
+                self.ws = websocket.WebSocketApp(
+                    WS_URL,
+                    on_open=self._on_open,
+                    on_message=self._on_message,
+                    on_close=self._on_close,
+                    on_error=self._on_error
+                )
+                self.ws.run_forever(ping_interval=12, ping_timeout=6)
+            except Exception as e:
+                logger.error(f"WS run exception: {e}")
+            if self.stop_event.is_set():
+                break
+            time.sleep(backoff)
+            backoff = min(backoff * 1.5, 30)
+    
+    def _on_open(self, ws):
+        logger.debug("WS opened")
+        self._send_enter_game()
+    
+    def _send_enter_game(self):
+        if self.ws:
+            payload = {
+                "msg_type": "handle_enter_game",
+                "asset_type": "BUILD",
+                "user_id": self.user_id,
+                "user_secret_key": self.secret_key
+            }
+            try:
+                self.ws.send(json.dumps(payload))
+            except Exception as e:
+                logger.error(f"Send enter_game error: {e}")
+    
+    def _on_message(self, ws, message):
+        try:
+            if isinstance(message, bytes):
+                message = message.decode()
+            data = json.loads(message)
+            msg_type = data.get("msg_type") or data.get("type") or ""
+            
+            # Extract issue_id
+            issue_id = None
+            for key in ("issue_id", "issueId", "issue"):
+                val = data.get(key) or (data.get("data") and data["data"].get(key))
+                if val is not None:
+                    try:
+                        issue_id = int(val)
+                        break
+                    except:
+                        pass
+            
+            if "issue_stat" in msg_type:
+                rooms = data.get("rooms") or (data.get("data") and data["data"].get("rooms")) or []
+                room_dict = {}
+                for rm in rooms:
+                    rid = int(rm.get("room_id") or rm.get("roomId") or 0)
+                    players = int(rm.get("user_cnt") or rm.get("userCount") or 0)
+                    bet = float(rm.get("total_bet_amount") or rm.get("totalBet") or 0)
+                    room_dict[rid] = {"players": players, "bet": bet}
+                self.on_issue_stat(issue_id, room_dict)
+            
+            elif "count_down" in msg_type:
+                cd = data.get("count_down") or data.get("countDown") or 0
+                try:
+                    cd = int(cd)
+                except:
+                    cd = 0
+                self.on_countdown(cd, issue_id)
+            
+            elif "result" in msg_type:
+                killed = data.get("killed_room") or data.get("killed_room_id")
+                if killed is None and isinstance(data.get("data"), dict):
+                    killed = data["data"].get("killed_room") or data["data"].get("killed_room_id")
+                if killed is not None:
+                    self.on_result(issue_id, int(killed))
+        
+        except Exception as e:
+            logger.error(f"WS on_message error: {e}")
+    
+    def _on_close(self, ws, code, reason):
+        logger.debug(f"WS closed: {code} {reason}")
+    
+    def _on_error(self, ws, error):
+        logger.error(f"WS error: {error}")
+
+# ---------- Giao diện người dùng (Rich) ----------
+class UIManager:
+    def __init__(self, config: dict):
+        self.config = config
+        self.layout = self._make_layout()
+        self.live = Live(self.layout, refresh_per_second=8, screen=True)
+        self.ui_state = UIState.IDLE
+        self.issue_id = None
+        self.count_down = 0
+        self.killed_room = None
+        self.predicted_room = None
+        self.room_state = {}
+        self.bet_history = deque(maxlen=100)
+        self.cumulative_profit = 0.0
+        self.current_build = 0.0
+        self.win_streak = 0
+        self.lose_streak = 0
+        self.max_win_streak = 0
+        self.max_lose_streak = 0
+        self.last_killed_room = None
+        self.ai_engine = None   # sẽ gán từ controller
+        self.bet_manager = None
+        self.auto_bet_enabled = config["auto_bet"]
+        self.dry_run = config["dry_run"]
+    
+    def _make_layout(self) -> Layout:
+        layout = Layout(name="root")
+        layout.split_column(
+            Layout(name="header", size=4),
+            Layout(name="content", ratio=4),
+            Layout(name="footer", ratio=2)
+        )
+        layout["content"].split_row(
+            Layout(name="content.left", ratio=3),
+            Layout(name="content.right", ratio=2)
+        )
+        layout["content.right"].split_column(
+            Layout(name="content.right.mid", size=9),
+            Layout(name="content.right.stat", ratio=1)
+        )
+        return layout
+    
+    def start(self):
+        self.live.__enter__()
+    
+    def stop(self):
+        self.live.__exit__(None, None, None)
+    
+    def update(self):
+        self.layout["header"].update(self._build_header())
+        self.layout["content.left"].update(self._build_rooms_table())
+        self.layout["content.right.mid"].update(self._build_mid())
+        self.layout["footer"].update(self._build_bet_table())
+        self.layout["content.right.stat"].update(self._build_stat_panel())
+    
+    def _build_header(self) -> Panel:
+        tbl = Table.grid(expand=True, padding=(0,1))
+        tbl.add_column(ratio=2)
+        tbl.add_column(ratio=1)
+        ab_status = "ON" if self.auto_bet_enabled else "OFF"
+        ab_color = "bold #00ff00" if self.auto_bet_enabled else "bold #ff0000"
+        left = Text.assemble(
+            ("🌐 SUPERIOR DEVIL V5 ", "bold blue"),
+            (f"- {self.config.get('bet_strategy', 'MARTINGALE')}", "dark_blue")
+        )
+        right = Text.assemble(
+            (human_ts(), "white dim"),
+            ("  •  ", "dim"),
+            (f"Auto Bet: {ab_status}", f"{ab_color}")
+        )
+        tbl.add_row(Align.left(left), Align.right(right))
+        balance = f"{self.current_build:,.4f}" if self.current_build else "-"
+        pnl = f"{self.cumulative_profit:+,.4f}"
+        pnl_color = "bold #00ff00" if self.cumulative_profit > 0 else "bold #ff0000" if self.cumulative_profit < 0 else "bold #add8e6"
+        targets = []
+        if self.config.get("stop_when_profit_reached"):
+            targets.append(f"🏆 TP@{self.config['profit_target']:,.2f}")
+        if self.config.get("stop_when_loss_reached"):
+            targets.append(f"🛡️ SL@{self.config['stop_loss_target']:,.2f}")
+        target_text = " | ".join(targets) if targets else ""
+        balance_text = Text.assemble(
+            ("BUILD: ", "white"), (f"{balance} ", "blue bold"),
+            ("Dry: " if self.dry_run else "", "yellow"), (f"{'ON' if self.dry_run else ''}", "yellow")
+        )
+        pnl_text = Text.assemble(("Lãi/lỗ: ", "white"), (pnl, pnl_color))
+        right_info = Table.grid(padding=(0,0))
+        right_info.add_row(Align.right(pnl_text))
+        if target_text:
+            right_info.add_row(Align.right(Text(target_text, style="dim")))
+        tbl.add_row(Align.left(balance_text), Align.right(right_info))
+        return Panel(tbl, box=box.HEAVY_HEAD, border_style="blue")
+    
+    def _build_rooms_table(self) -> Panel:
+        t = Table(box=box.MINIMAL_DOUBLE_HEAD, expand=True, title=Text("📊 DỮ LIỆU PHÒNG QUỶ", style="bold blue"))
+        t.add_column("ID", justify="center", width=3, style="bold #add8e6")
+        t.add_column("Phòng", width=18, style="bold white")
+        t.add_column("Players", justify="right", style="dark_blue")
+        t.add_column("Total Bet", justify="right", style="blue", min_width=12)
+        t.add_column("Status", justify="center")
+        
+        # Heatmap cho kill counts (20 ván gần)
+        recent_kills = list(self.ai_engine.kill_history) if self.ai_engine else []
+        kill_counts = {r: recent_kills.count(r) for r in ROOM_ORDER}
+        max_kill = max(kill_counts.values()) if kill_counts else 1
+        
+        for r in ROOM_ORDER:
+            st = self.room_state.get(r, {})
+            players = st.get("players", 0)
+            bet = st.get("bet", 0)
+            bet_fmt = f"{bet:,.4f}"
+            status = ""
+            row_style = ""
+            if self.killed_room == r:
+                status = f"[bold #ff0000]☠ KILL[/]"
+                row_style = "on #330000"
+            elif self.predicted_room == r:
+                status = f"[bold #00ff00]✓ DỰ ĐOÁN[/]"
+                row_style = "on #003300"
+            # Thêm heatmap cột
+            kc = kill_counts.get(r, 0)
+            intensity = kc / max_kill if max_kill > 0 else 0
+            heat = f"[rgb({int(255*intensity)},{int(255*(1-intensity))},100)]█ {kc}[/]"
+            t.add_row(str(r), ROOM_NAMES.get(r, f"P{r}"), str(players), bet_fmt, f"{status} {heat}", style=row_style)
+        return Panel(t, border_style="blue")
+    
+    def _build_mid(self) -> Panel:
+        border = "blue"
+        if self.ui_state == UIState.ANALYZING:
+            lines = []
+            lines.append(f"[bold #add8e6]ĐANG PHÂN TÍCH BẪY SÁT THỦ ...[/]")
+            lines.append(f"[white]Đếm ngược: [bold blue]{self.count_down}s[/]")
+            # Thanh tiến trình
+            progress = Progress(
+                TextColumn("[progress.description]{task.description}"),
+                BarColumn(),
+                TextColumn("[progress.percentage]{task.percentage:>3.0f}%"),
+                console=console,
+                transient=True
+            )
+            task = progress.add_task("", total=45)
+            progress.update(task, completed=45 - self.count_down if self.count_down else 0)
+            lines.append(progress)
+            lines.append(f"[white]Phòng sát thủ ván trước: [bold #ff0000]{ROOM_NAMES.get(self.last_killed_room, '-')}[/]")
+            txt = "\n".join(lines)
+            return Panel(Align.center(Text.from_markup(txt)), title="🔥 PHÂN TÍCH", border_style=border, height=9)
+        elif self.ui_state == UIState.PREDICTED:
+            name = ROOM_NAMES.get(self.predicted_room, f"P{self.predicted_room}")
+            bet_amt = self.bet_manager.current_bet if self.bet_manager else 0
+            lines = [
+                f"[bold #00ff00]🌐 AI CHỌN: {name}[/]",
+                f"[white]Số đặt: [bold blue]{bet_amt:,.4f} BUILD[/]",
+                f"[white]Phòng sát thủ ván trước: [bold #ff0000]{ROOM_NAMES.get(self.last_killed_room, '-')}[/]",
+                f"[white]Chuỗi: [bold #00ff00]W={self.win_streak}[/] | [bold #ff0000]L={self.lose_streak}[/]",
+                f"[white]Đếm ngược: [bold blue]{self.count_down}s[/]",
+                f"[#add8e6]Đang chờ sát thủ...[/]"
+            ]
+            return Panel(Align.center(Text.from_markup("\n".join(lines))), title="🎯 DỰ ĐOÁN", border_style=border, height=9)
+        elif self.ui_state == UIState.RESULT:
+            k_name = ROOM_NAMES.get(self.killed_room, "-")
+            last_bet = self.bet_history[0] if self.bet_history else {}
+            result = last_bet.get("result", "")
+            if result == "Thắng":
+                result_line = f"[bold #00ff00]✅ THẮNG CƯỢC! Lãi: {self.cumulative_profit:+.4f} BUILD[/]"
+                border = "#00ff00"
+            elif result == "Thua":
+                result_line = f"[bold #ff0000]❌ THUA CƯỢC! Lỗ: {self.cumulative_profit:+.4f} BUILD[/]"
+                border = "#ff0000"
+            else:
+                result_line = f"[#add8e6]Kết quả chưa xác định[/]"
+            next_bet = self.bet_manager.current_bet if self.bet_manager else 0
+            lines = [
+                f"[bold #ff0000]⚔️ SÁT THỦ VÀO: {k_name}[/]",
+                result_line,
+                f"[white]Chuỗi: [bold #00ff00]W={self.win_streak}[/] | [bold #ff0000]L={self.lose_streak}[/]",
+                f"[white]Cược tiếp theo: [bold blue]{next_bet:,.4f} BUILD[/]",
+                f"[white]Ván tiếp theo: [bold #add8e6]{(self.issue_id or 0)+1}[/]"
+            ]
+            return Panel(Align.center(Text.from_markup("\n".join(lines))), title="🔔 KẾT QUẢ", border_style=border, height=9)
+        else:
+            lines = [
+                "[bold #add8e6]--- HỆ THỐNG SUPERIOR DEVIL V5 ---[/]",
+                "[white]Chờ ván mới...[/]",
+                f"[white]Phòng sát thủ ván trước: [bold #ff0000]{ROOM_NAMES.get(self.last_killed_room, '-')}[/]",
+                f"[white]AI chọn: [bold #add8e6]{ROOM_NAMES.get(self.predicted_room, '-') if self.predicted_room else '-'}[/]",
+                f"[white]Lãi/lỗ tích lũy: [bold {'#00ff00' if self.cumulative_profit>=0 else '#ff0000'}]{self.cumulative_profit:+.4f} BUILD[/]"
+            ]
+            return Panel(Align.center(Text.from_markup("\n".join(lines))), title="⚙️ TRẠNG THÁI", border_style=border, height=9)
+    
+    def _build_bet_table(self) -> Panel:
+        t = Table(title=Text("📜 LỊCH SỬ CƯỢC (10 VÁN GẦN)", style="bold blue"), box=box.HEAVY_EDGE, expand=True)
+        t.add_column("Ván", justify="center", style="#add8e6")
+        t.add_column("Phòng Đặt", justify="center", style="white")
+        t.add_column("Tiền", justify="right", style="blue")
+        t.add_column("KQ", justify="center")
+        t.add_column("Phòng KILL", justify="center", style="dark_blue")
+        t.add_column("Thuật toán", style="dim")
+        
+        for b in list(self.bet_history)[-10:][::-1]:
+            issue = str(b.get("issue", "-"))
+            room = str(b.get("room", "-"))
+            amt = f"{b.get('amount', 0):,.4f}"
+            res = b.get("result", "-")
+            res_style = "#00ff00" if res == "Thắng" else "#ff0000" if res == "Thua" else "#add8e6"
+            killed = b.get("killed_room_id")
+            killed_display = ROOM_NAMES.get(killed, str(killed)) if killed else "-"
+            if room.isdigit() and killed and int(room) == killed:
+                killed_style = "#ff0000"
+            else:
+                killed_style = "#00ff00" if killed else "dark_blue"
+            algo = b.get("algo", "-")[:12]
+            t.add_row(issue, room, amt, f"[{res_style}]{res}[/]", f"[{killed_style}]{killed_display}[/]", algo)
+        return Panel(t, border_style="blue")
+    
+    def _build_stat_panel(self) -> Panel:
+        grid = Table.grid(padding=(0,1))
+        grid.add_column()
+        total_wins = sum(1 for b in self.bet_history if b.get("result") == "Thắng")
+        total_losses = sum(1 for b in self.bet_history if b.get("result") == "Thua")
+        total = total_wins + total_losses
+        win_rate = (total_wins / total * 100) if total > 0 else 0
+        lines = [
+            f"[white]Phiên hiện: [bold #add8e6]{self.issue_id or '-'}[/]",
+            f"[white]Tổng ván: [bold blue]{self.ai_engine.round_index if self.ai_engine else 0}[/]",
+            f"[white]Tổng W/L: [bold #00ff00]{total_wins}[/]/[bold #ff0000]{total_losses}[/]",
+            f"[white]Tỷ lệ Win: [bold blue]{win_rate:.2f}%[/]",
+            f"[white]MAX W/L: [bold #00ff00]{self.max_win_streak}[/]/[bold #ff0000]{self.max_lose_streak}[/]"
+        ]
+        grid.add_row(Align.left(Text.from_markup("\n".join(lines))))
+        return Panel(grid, title="📈 THỐNG KÊ", border_style="blue", height=9)
+
+# ---------- Controller chính ----------
+class SuperiorDevilV5:
+    def __init__(self, config_path: Optional[str] = None):
+        # Load config
+        self.config = DEFAULT_CONFIG.copy()
+        if config_path:
+            try:
+                with open(config_path) as f:
+                    user_config = json.load(f)
+                    self.config.update(user_config)
+            except Exception as e:
+                console.print(f"[red]Lỗi đọc config: {e}. Dùng mặc định.[/]")
+        
+        # Nếu chưa có user_id/secret_key, hỏi link
+        if not self.config["user_id"] or not self.config["secret_key"]:
+            self._prompt_login()
+        
+        # Khởi tạo các module
+        self.db = Database(self.config["db_path"])
+        self.notifier = Notifier(self.config["telegram_token"], self.config["telegram_chat_id"])
+        self.bet_manager = BetManager(self.config)
+        self.ai_engine = AIEngine(self.config["ai_config"])
+        self.ui = UIManager(self.config)
+        self.ui.ai_engine = self.ai_engine
+        self.ui.bet_manager = self.bet_manager
+        self.ui.auto_bet_enabled = self.config["auto_bet"]
+        
+        # State
+        self.room_state = {r: {"players": 0, "bet": 0} for r in ROOM_ORDER}
+        self.issue_id = None
+        self.predicted_room = None
+        self.prediction_locked = False
+        self.skip_next_round_flag = False
+        self.rounds_since_skip = 0
+        self.pause_remaining = 0
+        self.stop_flag = False
+        
+        # Các thông số profit/loss
+        self.starting_balance = None
+        self.cumulative_profit = 0.0
+        self.profit_target = None
+        self.stop_loss_target = None
+        self.stop_when_profit_reached = False
+        self.stop_when_loss_reached = False
+        
+        # Threads
+        self.ws_client = None
+        self.balance_poller = None
+        self.monitor_thread = None
+    
+    def _prompt_login(self):
+        console.print(Rule("[bold blue]ĐĂNG NHẬP[/]"))
+        link = safe_input("Dán link trò chơi (chứa userId & secretKey) > ", default="")
+        if not link:
+            console.print("[red]Không có link. Thoát.[/]")
+            sys.exit(1)
+        try:
+            parsed = urlparse(link)
+            params = parse_qs(parsed.query)
+            uid = params.get('userId', [None])[0] or params.get('uid', [None])[0]
+            secret = params.get('secretKey', [None])[0] or params.get('secret', [None])[0]
+            if not uid or not secret:
+                raise ValueError("Không tìm thấy userId/secretKey")
+            self.config["user_id"] = int(uid)
+            self.config["secret_key"] = secret
+            console.print(f"[green]✅ Đã đọc userId={uid}[/]")
+        except Exception as e:
+            console.print(f"[red]Link không hợp lệ: {e}. Thoát.[/]")
+            sys.exit(1)
+    
+    def _on_balance_update(self, build: float, delta: float, info: dict):
+        """Callback từ BalancePoller"""
+        self.ui.current_build = build
+        if self.starting_balance is None:
+            self.starting_balance = build
+        else:
+            self.cumulative_profit += delta
+            self.ui.cumulative_profit = self.cumulative_profit
+        self.bet_manager.update_balance(build)
+        self.db.insert_balance(build, None, None)
+    
+    def _on_issue_stat(self, issue_id: Optional[int], room_dict: dict):
+        """Xử lý khi có notify_issue_stat"""
+        if issue_id is None:
+            return
+        self.issue_id = issue_id
+        self.ui.issue_id = issue_id
+        # Cập nhật room_state
+        for rid, data in room_dict.items():
+            if rid in self.room_state:
+                self.room_state[rid] = data
+                # Cập nhật BPP cho AI
+                players = data.get("players", 0)
+                bet = data.get("bet", 0)
+                if players > 0:
+                    bpp = bet / players
+                    self.ai_engine.update_room_bpp(rid, bpp)
+        self.ui.room_state = self.room_state
+        
+        # Nếu issue mới, reset trạng thái dự đoán
+        if issue_id != getattr(self, '_last_issue', None):
+            self._last_issue = issue_id
+            self.prediction_locked = False
+            self.predicted_room = None
+            self.ui.predicted_room = None
+            self.ui.ui_state = UIState.ANALYZING
+    
+    def _on_countdown(self, cd: int, issue_id: Optional[int]):
+        """Xử lý countdown"""
+        self.ui.count_down = cd
+        if cd <= 10 and not self.prediction_locked and self.issue_id == issue_id:
+            self._lock_prediction()
+    
+    def _on_result(self, issue_id: int, killed_room: int):
+        """Xử lý kết quả ván"""
+        self.db.insert_round(issue_id, killed_room)
+        self.ai_engine.update_result(killed_room)
+        self.ui.killed_room = killed_room
+        self.ui.last_killed_room = killed_room
+        self.ui.ui_state = UIState.RESULT
+        
+        # Cập nhật kết quả cược trong lịch sử
+        self._update_bet_result(issue_id, killed_room)
+        
+        # Kiểm tra điều kiện dừng (sau 1.2s để balance kịp update)
+        threading.Timer(1.2, self._check_stop_conditions).start()
+    
+    def _update_bet_result(self, issue_id: int, killed_room: int):
+        """Tìm cược tương ứng và cập nhật kết quả"""
+        for bet in self.ui.bet_history:
+            if bet.get("issue") == issue_id:
+                placed = bet.get("room")
+                is_win = (placed != killed_room)
+                bet["result"] = "Thắng" if is_win else "Thua"
+                bet["killed_room_id"] = killed_room
+                bet["delta"] = bet["amount"] if is_win else -bet["amount"]
+                
+                # Cập nhật chuỗi thắng/thua
+                self.bet_manager.record_result(is_win, bet["amount"])
+                self.ui.win_streak = self.bet_manager.win_streak
+                self.ui.lose_streak = self.bet_manager.lose_streak
+                self.ui.max_win_streak = max(self.ui.max_win_streak, self.bet_manager.win_streak)
+                self.ui.max_lose_streak = max(self.ui.max_lose_streak, self.bet_manager.lose_streak)
+                
+                # Cập nhật pause sau thua
+                if not is_win and self.config["pause_after_losses"] > 0:
+                    self.pause_remaining = self.config["pause_after_losses"]
+                
+                # Ghi vào DB
+                self.db.insert_bet(issue_id, placed, bet["amount"], bet["result"],
+                                   bet["delta"], bet.get("algo", ""), killed_room)
+                
+                # Train AI nếu có ML
+                if self.config["ai_config"].get("use_ml"):
+                    was_killed = (placed == killed_room)
+                    self.ai_engine.train_step(placed, was_killed, self.room_state)
+                break
+    
+    def _check_stop_conditions(self):
+        """Kiểm tra take profit / stop loss"""
+        if self.stop_flag:
+            return
+        if self.stop_when_profit_reached and self.profit_target is not None:
+            if self.cumulative_profit >= self.profit_target:
+                console.print(f"[green]🎉 ĐẠT MỤC TIÊU LÃI! Dừng tool.[/]")
+                self.notifier.send(f"🎉 Đạt mục tiêu lãi: {self.cumulative_profit:,.4f} BUILD")
+                self.stop_flag = True
+        if self.stop_when_loss_reached and self.stop_loss_target is not None:
+            if self.cumulative_profit <= -self.stop_loss_target:
+                console.print(f"[red]⚠️ STOP LOSS! Dừng tool.[/]")
+                self.notifier.send(f"⚠️ Stop loss: {self.cumulative_profit:,.4f} BUILD")
+                self.stop_flag = True
+    
+    def _lock_prediction(self):
+        """Khóa dự đoán và đặt cược"""
+        if self.prediction_locked or self.stop_flag:
+            return
+        self.prediction_locked = True
+        
+        # Nếu đang trong thời gian nghỉ, không đặt cược
+        if self.pause_remaining > 0:
+            console.print(f"[yellow]⏸️ Nghỉ sau thua, còn {self.pause_remaining} ván.[/]")
+            self.pause_remaining -= 1
+            return
+        
+        # Dự đoán phòng
+        room_id, algo = self.ai_engine.predict(self.room_state)
+        self.predicted_room = room_id
+        self.ui.predicted_room = room_id
+        self.ui.ui_state = UIState.PREDICTED
+        
+        # Nếu là dry run hoặc auto_bet tắt, chỉ hiển thị
+        if not self.config["auto_bet"] or self.config["dry_run"]:
+            mode = "DRY RUN" if self.config["dry_run"] else "AUTO_BET OFF"
+            console.print(f"[yellow]ℹ️ {mode}: Dự đoán phòng {room_id} ({algo})[/]")
+            return
+        
+        # Tính tiền cược
+        bet_amount = self.bet_manager.calculate_bet()
+        
+        # Kiểm tra số dư
+        if bet_amount > self.ui.current_build:
+            console.print(f"[red]⚠️ Không đủ BUILD: cần {bet_amount:,.4f}, có {self.ui.current_build:,.4f}[/]")
+            return
+        
+        # Đặt cược bất đồng bộ
+        self._place_bet_async(self.issue_id, room_id, bet_amount, algo)
+    
+    def _place_bet_async(self, issue: int, room: int, amount: float, algo: str):
+        def worker():
+            # Tạo bản ghi tạm thời
+            rec = {
+                "issue": issue, "room": room, "amount": amount,
+                "time": human_ts(), "result": "Đang", "algo": algo,
+                "delta": 0.0, "killed_room_id": None
+            }
+            self.ui.bet_history.appendleft(rec)
+            
+            # Gọi API
+            headers = {
+                "content-type": "application/json",
+                "user-id": str(self.config["user_id"]),
+                "user-secret-key": self.config["secret_key"]
+            }
+            payload = {
+                "asset_type": "BUILD",
+                "user_id": self.config["user_id"],
+                "room_id": int(room),
+                "bet_amount": float(amount)
+            }
+            try:
+                resp = requests.post(BET_API_URL, headers=headers, json=payload, timeout=6)
+                result = resp.json()
+                if result.get("msg") == "ok" or result.get("code") == 0:
+                    console.print(f"[green]✅ Đặt thành công {amount:,.4f} BUILD vào phòng {room} (v{issue})[/]")
+                    rec["resp"] = result
+                else:
+                    console.print(f"[red]❌ Đặt lỗi: {result}[/]")
+                    rec["resp"] = result
+            except Exception as e:
+                console.print(f"[red]❌ Exception khi đặt: {e}[/]")
+                rec["resp"] = {"error": str(e)}
+        
+        threading.Thread(target=worker, daemon=True).start()
+    
+    def run(self):
+        """Khởi chạy toàn bộ hệ thống"""
+        # Gửi thông báo khởi động
+        self.notifier.send(f"🚀 SUPERIOR DEVIL V5 khởi động tại {human_ts()}")
+        
+        # Khởi tạo Balance Poller
+        self.balance_poller = BalancePoller(
+            self.config["user_id"],
+            self.config["secret_key"],
+            interval=4.0,
+            callback=self._on_balance_update
+        )
+        self.balance_poller.start()
+        
+        # Khởi tạo WebSocket
+        self.ws_client = WebSocketClient(
+            self.config["user_id"],
+            self.config["secret_key"],
+            on_issue_stat=self._on_issue_stat,
+            on_countdown=self._on_countdown,
+            on_result=self._on_result
+        )
+        self.ws_client.start()
+        
+        # UI
+        self.ui.start()
+        
+        # Vòng lặp chính
+        try:
+            while not self.stop_flag:
+                self.ui.update()
+                time.sleep(0.12)
+        except KeyboardInterrupt:
+            console.print("[yellow]Thoát bởi người dùng.[/]")
+            self.notifier.send("🛑 Tool dừng bởi người dùng.")
+        finally:
+            self.shutdown()
+    
+    def shutdown(self):
+        """Dọn dẹp tài nguyên"""
+        self.stop_flag = True
+        if self.ws_client:
+            self.ws_client.stop()
+        if self.balance_poller:
+            self.balance_poller.stop()
+        self.ui.stop()
+        console.print("[blue]Đã dừng tool.[/]")
+
+# ---------- Hàm cấu hình nhanh từ terminal ----------
+def quick_setup():
+    """Tạo file config mẫu nếu chưa có"""
+    if not os.path.exists("config.json"):
+        with open("config.json", "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_CONFIG, f, indent=4, ensure_ascii=False)
+        console.print("[green]Đã tạo file config.json mẫu. Hãy điền userId và secretKey.[/]")
+        sys.exit(0)
+
+# ---------- Entry point ----------
+if __name__ == "__main__":
+    import os
+    # Nếu có tham số dòng lệnh: --config <path>
+    config_file = "config.json"
+    if len(sys.argv) > 1 and sys.argv[1] == "--config" and len(sys.argv) > 2:
+        config_file = sys.argv[2]
+    
+    if not os.path.exists(config_file):
+        quick_setup()
+    
+    app = SuperiorDevilV5(config_file)
+    app.run()
